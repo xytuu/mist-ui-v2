@@ -1,3 +1,7 @@
+-- Mist UI v2 - MistHub-compatible build
+-- Includes slider increments, Linoria-style control aliases, multiselect Value maps,
+-- SetValue/SetValues aliases, OnChanged behavior, legacy notifications, and Window:Toggle.
+
 ----------------------------------------------------------------------
 -- SINGLETON GUARD: destroy any previous MistHub instance on re-execute
 ----------------------------------------------------------------------
@@ -399,6 +403,22 @@ setmetatable(Library.Options, {
 		end
 	end
 })
+
+-- Normalize the legacy Linoria-style control config used by existing scripts.
+-- This keeps compatibility inside Mist UI instead of requiring per-script adapters.
+local function legacyControlConfig(flag, oldConfig)
+	local config = table.clone(oldConfig or {})
+	config.Flag = flag or config.Flag
+	config.Title = config.Title or config.Text
+	config.Desc = config.Desc or config.Tooltip
+	config.Options = config.Options or config.Values
+	config.Decimals = config.Decimals or config.Rounding
+	config.Text = nil
+	config.Tooltip = nil
+	config.Values = nil
+	config.Rounding = nil
+	return config
+end
 
 local makeCompatible = LPH_JIT(function(api, flag, isToggle)
 	if not api then return end
@@ -831,6 +851,15 @@ function Library:CreateWindow(opts)
 	})
 	corner(underlineBar, 1)
 	self.UnderlineBar = underlineBar
+
+	-- Whenever the pill row re-lays-out (tab switch, AutomaticSize, scale change),
+	-- re-glue the underline to the active pill.
+	local function onPillLayoutChanged()
+		self:_RefreshUnderline(false)
+	end
+	self:TrackConnection(pillHolder:GetPropertyChangedSignal("AbsoluteSize"):Connect(onPillLayoutChanged))
+	self:TrackConnection(pillHolder:GetPropertyChangedSignal("AbsolutePosition"):Connect(onPillLayoutChanged))
+	self:TrackConnection(topBar:GetPropertyChangedSignal("AbsolutePosition"):Connect(onPillLayoutChanged))
 
 	-- Main Window Body
 	local body = new("Frame", {
@@ -1633,8 +1662,14 @@ end
 -- correct, even on the very first render before anything is clicked.
 function Library:_PlaceUnderline(pill, animate)
 	if not pill or not pill.Parent then return end
-	local rel = pill.AbsolutePosition.X - self.TopBar.AbsolutePosition.X
-	local w = pill.AbsoluteSize.X
+
+	-- AbsolutePosition/AbsoluteSize include the UIScale on the container;
+	-- Position/Size offsets inside the topbar get scaled again, so undo it here.
+	local scale = (self._uiScale and self._uiScale.Scale) or 1
+	if scale <= 0 then scale = 1 end
+
+	local rel = (pill.AbsolutePosition.X - self.TopBar.AbsolutePosition.X) / scale
+	local w = pill.AbsoluteSize.X / scale
 	if w <= 0 then return end
 	self.UnderlineBar.Visible = true
 
@@ -1642,8 +1677,14 @@ function Library:_PlaceUnderline(pill, animate)
 	local targetX = rel + (w - targetWidth) / 2
 	local targetHeight = 1.5
 
+	-- Kill any in-flight tween so it can't overwrite a newer, correct placement
+	if self._underlineTween then
+		self._underlineTween:Cancel()
+		self._underlineTween = nil
+	end
+
 	if animate then
-		tween(self.UnderlineBar, 0.22, {
+		self._underlineTween = tween(self.UnderlineBar, 0.22, {
 			Position = UDim2.new(0, targetX, 0, 31),
 			Size = UDim2.new(0, targetWidth, 0, targetHeight)
 		}, Enum.EasingStyle.Quint)
@@ -1653,6 +1694,13 @@ function Library:_PlaceUnderline(pill, animate)
 	end
 end
 
+-- Re-snap the underline to whichever pill is currently active
+function Library:_RefreshUnderline(animate)
+	local tab = self._activeTab
+	if tab and tab._activePage and tab._activePage._pill then
+		self:_PlaceUnderline(tab._activePage._pill, animate)
+	end
+end
 ----------------------------------------------------------------------
 -- CUSTOM POPUP/MODAL SYSTEM (Springy Zoom + Fade)
 ----------------------------------------------------------------------
@@ -2005,8 +2053,8 @@ function Library:CreateTab(o)
 		win.PillHolder.Visible = hasPills
 		win.TopBar.Visible = hasPills
 		if hasPills then
-			win.Body.Position = UDim2.fromOffset(0, 38)
-			win.Body.Size = UDim2.new(1, 0, 1, -38)
+			win.Body.Position = UDim2.fromOffset(0, 48)
+			win.Body.Size = UDim2.new(1, 0, 1, -48)
 		else
 			win.Body.Position = UDim2.fromOffset(0, 0)
 			win.Body.Size = UDim2.new(1, 0, 1, 0)
@@ -2015,7 +2063,13 @@ function Library:CreateTab(o)
 		-- Slide the top underline selector to this tab's active sub-page
 		if tab._activePage and tab._activePage._pill then
 			task.defer(function()
-				win:_PlaceUnderline(tab._activePage._pill, true)
+				-- place immediately (no slide from the previous tab's pill)...
+				win:_PlaceUnderline(tab._activePage._pill, false)
+				-- ...then once more after the layout has actually settled
+				RunService.RenderStepped:Wait()
+				if win._activeTab == tab then
+					win:_RefreshUnderline(false)
+				end
 			end)
 		else
 			win.UnderlineBar.Visible = false
@@ -4559,6 +4613,28 @@ function Library:_CreateSection(page, title, side, translationKey, borderless)
 		return proxy
 	end
 
+	-- Legacy API aliases. Config translation lives in the library so client
+	-- scripts can use AddToggle/AddDropdown/AddSlider without adapter wrappers.
+	function section:AddToggle(flag, config)
+		return self:CreateToggle(legacyControlConfig(flag, config))
+	end
+
+	function section:AddDropdown(flag, config)
+		return self:CreateDropdown(legacyControlConfig(flag, config))
+	end
+
+	function section:AddSlider(flag, config)
+		return self:CreateSlider(legacyControlConfig(flag, config))
+	end
+
+	function section:AddButton(config)
+		return self:CreateButton(legacyControlConfig(nil, config))
+	end
+
+	function section:AddTextbox(flag, config)
+		return self:CreateInput(legacyControlConfig(flag, config))
+	end
+
 	table.insert(page.Sections, section)
 	return section
 end
@@ -4568,6 +4644,9 @@ end
 ----------------------------------------------------------------------
 function Library:Notify(opts)
 	opts = opts or {}
+	-- Accept both Mist UI names and legacy script names.
+	opts.Content = opts.Content or opts.Description
+	opts.Duration = opts.Duration or opts.Time
 
 	local notifContainer = self.Gui and self.Gui:FindFirstChild("NotifContainer")
 	if not notifContainer and self.Gui then
